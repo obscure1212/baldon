@@ -123,14 +123,97 @@ export default function HomePage() {
     rec.start();
   };
 
-  const speak = (text: string) => {
-    if (!ttsEnabled) return;
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.rate = 1.0;
-    utter.pitch = voice.includes('female') ? 1.1 : 0.95;
-    utter.onstart = () => setAgentSpeaking(true);
-    utter.onend = () => setAgentSpeaking(false);
-    speechSynthesis.speak(utter);
+  type TTSProvider = 'elevenlabs' | 'google' | 'aws';
+  const [ttsProvider, setTtsProvider] = useState<TTSProvider>('google');
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const agentAnalyserRef = useRef<AnalyserNode | null>(null);
+  const agentAudioCtxRef = useRef<AudioContext | null>(null);
+  const mediaSourceRef = useRef<MediaSource | null>(null);
+  const sourceBufferRef = useRef<SourceBuffer | null>(null);
+  const pendingChunksRef = useRef<Uint8Array[]>([]);
+  const isAppendingRef = useRef(false);
+
+  const setupAgentVisualizer = () => {
+    if (agentAnalyserRef.current) return;
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    agentAudioCtxRef.current = ctx;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    agentAnalyserRef.current = analyser;
+  };
+
+  const animateAgentVisualizer = () => {
+    const analyser = agentAnalyserRef.current; if (!analyser) return;
+    const bars = document.querySelectorAll('#agentVisualizer .bar');
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    const loop = () => {
+      analyser.getByteFrequencyData(data);
+      const avg = data.reduce((a,b)=>a+b,0)/data.length; setAgentSpeaking(avg>12);
+      bars.forEach((bar, i) => { (bar as HTMLElement).style.height = `${Math.max(4, (data[i%data.length]/255)*50)}px`; });
+      requestAnimationFrame(loop);
+    };
+    loop();
+  };
+
+  const ensureMediaSource = async (): Promise<HTMLAudioElement> => {
+    setupAgentVisualizer();
+    const audioEl = ttsAudioRef.current || new Audio();
+    ttsAudioRef.current = audioEl;
+    if (!mediaSourceRef.current) {
+      const ms = new MediaSource();
+      mediaSourceRef.current = ms;
+      audioEl.src = URL.createObjectURL(ms);
+      ms.addEventListener('sourceopen', () => {
+        try {
+          const sb = ms.addSourceBuffer('audio/mpeg');
+          sourceBufferRef.current = sb;
+          sb.addEventListener('updateend', () => {
+            isAppendingRef.current = false;
+            const next = pendingChunksRef.current.shift();
+            if (next && !sb.updating) { isAppendingRef.current = true; sb.appendBuffer(next); }
+          });
+        } catch (e) { console.error('SourceBuffer error', e); }
+      });
+    }
+    // Connect analyser
+    const ctx = agentAudioCtxRef.current!;
+    const srcNode = ctx.createMediaElementSource(audioEl);
+    srcNode.connect(agentAnalyserRef.current!);
+    agentAnalyserRef.current!.connect(ctx.destination);
+    animateAgentVisualizer();
+    return audioEl;
+  };
+
+  const speak = async (text: string) => {
+    if (!ttsEnabled || !text) return;
+    const audioEl = await ensureMediaSource();
+    const url = `/api/tts?${new URLSearchParams({ text, voice, provider: ttsProvider, stream: '1' }).toString()}`;
+    const res = await fetch(url);
+    if (!res.ok || !res.body) return;
+    const reader = res.body.getReader();
+    const pump = async () => {
+      const { done, value } = await reader.read();
+      if (done) { mediaSourceRef.current?.endOfStream?.(); return; }
+      if (value) {
+        const sb = sourceBufferRef.current;
+        const chunk = new Uint8Array(value);
+        if (sb) {
+          if (!sb.updating && !isAppendingRef.current) { isAppendingRef.current = true; sb.appendBuffer(chunk); }
+          else pendingChunksRef.current.push(chunk);
+        } else {
+          // Fallback: assign to src directly if MSE not ready
+          const blob = new Blob([chunk], { type: 'audio/mpeg' });
+          audioEl.src = URL.createObjectURL(blob);
+        }
+      }
+      pump();
+    };
+    audioEl.onplay = () => setAgentSpeaking(true);
+    audioEl.onended = () => setAgentSpeaking(false);
+    audioEl.onerror = () => setAgentSpeaking(false);
+    if (audioEl.paused) await audioEl.play().catch(()=>{});
+    pump();
   };
 
   const send = async () => {
@@ -216,6 +299,7 @@ export default function HomePage() {
   };
 
   
+const lastVisionAt = { t: 0 };
 const captureFrames = async () => {
   const video = videoRef.current; if (!video) return;
   const canvas = document.createElement('canvas');
@@ -223,14 +307,21 @@ const captureFrames = async () => {
   const ctx = canvas.getContext('2d'); if (!ctx) return;
   while (screenEnabled) {
     try {
+      const now = Date.now();
+      if (now - lastVisionAt.t < 1100) { await new Promise(r => setTimeout(r, 200)); continue; }
       ctx.drawImage(video, 0, 0, W, H);
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
-      if (blob) {
-        const dataUrl = canvas.toDataURL('image/png');
-        await fetch('/api/vision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image: dataUrl }) });
+      const dataUrl = canvas.toDataURL('image/png');
+      setAnalysisStatus('analyzing');
+      const res = await fetch('/api/vision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image: dataUrl }) });
+      const j = await res.json().catch(() => ({} as any));
+      const analysis = j?.analysis as string | undefined;
+      if (analysis && typeof analysis === 'string') {
+        setMessages((m) => [...m, { id: uuid(), role: 'assistant', text: `[Vision] ${analysis}`, ts: nowTs() }]);
       }
+      lastVisionAt.t = now;
     } catch {}
-    await new Promise(r => setTimeout(r, 1200));
+    setAnalysisStatus('idle');
+    await new Promise(r => setTimeout(r, 200));
   }
 };
 
@@ -316,6 +407,11 @@ const toggleScreenShare = async () => {
             <div className="mt-3 flex items-center gap-3">
               <select className="select w-full" value={model} onChange={(e) => setModel(e.target.value as ModelKey)}>
                 {MODELS.map((m) => (<option key={m.key} value={m.key}>{m.label}</option>))}
+              </select>
+              <select className="select" value={ttsProvider} onChange={(e) => setTtsProvider(e.target.value as any)}>
+                <option value="elevenlabs">ElevenLabs</option>
+                <option value="google">Google TTS</option>
+                <option value="aws">AWS Polly</option>
               </select>
             </div>
           </div>
